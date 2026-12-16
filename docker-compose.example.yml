@@ -1,0 +1,11 @@
+services:
+  nexo-agent:
+    image: "${NEXO_AGENT_IMAGE:-ghcr.io/nexo-tunnel/agent:latest}"
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?define TUNNEL_TOKEN in .env}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
