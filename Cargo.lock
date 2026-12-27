@@ -427,6 +427,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sha2",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

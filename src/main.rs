@@ -1,4 +1,4 @@
-use nexo_agent::run;
+use nexo_agent::{AllowedTargets, run};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -19,6 +19,15 @@ async fn main() {
         }
     };
 
+    let spec = std::env::var("NEXO_ALLOWED_TARGETS").unwrap_or_default();
+    let allowed = match AllowedTargets::parse(&spec) {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            tracing::error!(error = %e, "NEXO_ALLOWED_TARGETS is required, for example web:80");
+            std::process::exit(2);
+        }
+    };
+
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     tokio::spawn(async move {
@@ -26,7 +35,7 @@ async fn main() {
         signal_cancel.cancel();
     });
 
-    if let Err(e) = run(&token, cancel).await {
+    if let Err(e) = run(&token, allowed, cancel).await {
         tracing::error!(error = %e, "agent stopped");
         std::process::exit(1);
     }
