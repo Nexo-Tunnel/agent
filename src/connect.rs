@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use yamux::{Connection, Mode};
 
 use crate::pinned::PinnedCertVerifier;
+use crate::targets::AllowedTargets;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,15 +44,20 @@ pub enum AgentError {
     Timeout,
 }
 
-pub async fn run(token: &str, cancel: CancellationToken) -> Result<(), AgentError> {
+pub async fn run(
+    token: &str,
+    allowed: AllowedTargets,
+    cancel: CancellationToken,
+) -> Result<(), AgentError> {
     let decoded = decode_token(token)?;
+    let allowed = Arc::new(allowed);
     let mut backoff = Duration::from_secs(1);
     loop {
         if cancel.is_cancelled() {
             return Ok(());
         }
         let started = tokio::time::Instant::now();
-        match connect_once(&decoded, cancel.clone()).await {
+        match connect_once(&decoded, &allowed, cancel.clone()).await {
             Ok(()) => tracing::info!("edge closed the session"),
             Err(e) => tracing::warn!(error = %e, "connection failed"),
         }
@@ -79,6 +85,7 @@ fn jitter_millis() -> Duration {
 
 async fn connect_once(
     decoded: &nexo_proto::DecodedToken,
+    allowed: &Arc<AllowedTargets>,
     cancel: CancellationToken,
 ) -> Result<(), AgentError> {
     #[allow(deprecated)]
@@ -98,6 +105,7 @@ async fn connect_once(
         .await
         .map_err(|_| AgentError::Timeout)??;
     tcp.set_nodelay(true)?;
+    detect_dead_peer(&tcp)?;
 
     let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
         .await
@@ -141,9 +149,10 @@ async fn connect_once(
             SessionEvent::Inbound(Some(Ok(stream))) => {
                 match Arc::clone(&slots).try_acquire_owned() {
                     Ok(permit) => {
+                        let allowed = allowed.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = serve_stream(stream).await {
+                            if let Err(e) = serve_stream(stream, &allowed).await {
                                 tracing::debug!(error = %e, "stream failed");
                             }
                         });
@@ -164,7 +173,22 @@ enum SessionEvent {
     Inbound(Option<Result<yamux::Stream, yamux::ConnectionError>>),
 }
 
-async fn serve_stream(stream: yamux::Stream) -> Result<(), AgentError> {
+/// Without keepalive a link that silently dies (new address, lost route) is
+/// never noticed by the side that is only waiting to read.
+fn detect_dead_peer(tcp: &TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(tcp);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(60)))?;
+    Ok(())
+}
+
+async fn serve_stream(stream: yamux::Stream, allowed: &AllowedTargets) -> Result<(), AgentError> {
     let mut stream = stream.compat();
     let mut len_buf = [0u8; 1];
     tokio::time::timeout(DIAL_TARGET_TIMEOUT, stream.read_exact(&mut len_buf))
@@ -179,6 +203,11 @@ async fn serve_stream(stream: yamux::Stream) -> Result<(), AgentError> {
     raw.push(len_buf[0]);
     raw.extend_from_slice(&rest);
     let open = StreamOpen::decode(&raw)?;
+    if !allowed.allows(&open.host, open.port) {
+        // Dropping the stream closes it: the edge sees the refusal.
+        tracing::warn!(host = %open.host, port = open.port, "target not allowed");
+        return Ok(());
+    }
     match open.kind {
         StreamKind::Tcp => serve_tcp(stream, open).await,
         StreamKind::Udp => serve_udp(stream, open).await,

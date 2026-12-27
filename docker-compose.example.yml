@@ -4,6 +4,7 @@ services:
     restart: unless-stopped
     environment:
       TUNNEL_TOKEN: "${TUNNEL_TOKEN:?define TUNNEL_TOKEN in .env}"
+      NEXO_ALLOWED_TARGETS: "${NEXO_ALLOWED_TARGETS:?define NEXO_ALLOWED_TARGETS, for example web:80}"
     read_only: true
     cap_drop:
       - ALL
